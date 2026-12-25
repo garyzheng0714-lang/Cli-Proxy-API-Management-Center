@@ -37,7 +37,11 @@ import {
   supportsPluginVersionSelection,
   type PluginReleaseVersion,
 } from './pluginReleaseVersions';
-import { waitForPluginStoreState } from './pluginPolling';
+import {
+  createPollingScope,
+  waitForPluginStoreState,
+  type PollingScope,
+} from './pluginPolling';
 import styles from './PluginStorePage.module.scss';
 
 type StoreStatusFilter = 'all' | 'installed' | 'notInstalled' | 'updates';
@@ -464,6 +468,7 @@ export function PluginStorePage() {
   const navigate = useNavigate();
   const connectionStatus = useAuthStore((state) => state.connectionStatus);
   const apiBase = useAuthStore((state) => state.apiBase);
+  const managementKey = useAuthStore((state) => state.managementKey);
   const clearConfigCache = useConfigStore((state) => state.clearCache);
   const showNotification = useNotificationStore((state) => state.showNotification);
 
@@ -487,6 +492,15 @@ export function PluginStorePage() {
   const [installOptionsEntry, setInstallOptionsEntry] = useState<PluginStoreEntry | null>(null);
   const [installOptionsIsUpdate, setInstallOptionsIsUpdate] = useState(false);
   const [installVersion, setInstallVersion] = useState('');
+  const pollAbortRef = useRef<PollingScope | null>(null);
+
+  useEffect(() => {
+    const scope = createPollingScope(`${connectionStatus}\0${apiBase}\0${managementKey}`);
+    pollAbortRef.current = scope;
+    return () => {
+      scope.abort();
+    };
+  }, [connectionStatus, apiBase, managementKey]);
 
   const connected = connectionStatus === 'connected';
 
@@ -497,12 +511,15 @@ export function PluginStorePage() {
       return;
     }
 
+    const scope = pollAbortRef.current;
     setLoading(true);
     setError(null);
     try {
       const store = await pluginStoreApi.list();
+      if (scope?.aborted) return;
       setData(store);
     } catch (err: unknown) {
+      if (scope?.aborted) return;
       const status = getErrorStatus(err);
       if (status === 404) {
         setError({ kind: 'unsupported', message: t('plugin_store.unsupported_backend') });
@@ -521,7 +538,9 @@ export function PluginStorePage() {
         });
       }
     } finally {
-      setLoading(false);
+      if (!scope?.aborted) {
+        setLoading(false);
+      }
     }
   }, [connected, t]);
 
@@ -655,6 +674,9 @@ export function PluginStorePage() {
 
   const runInstall = useCallback(
     async (entry: PluginStoreEntry, isUpdate: boolean, requestedVersion = '') => {
+      const scope = pollAbortRef.current;
+      if (!scope || scope.aborted) return;
+      const signal = scope.startOperation();
       const entryKey = getStoreEntryKey(entry);
       const failedKey = isUpdate ? 'plugin_store.update_failed' : 'plugin_store.install_failed';
       const version = requestedVersion.trim();
@@ -665,6 +687,7 @@ export function PluginStorePage() {
           version: version || undefined,
         });
         clearConfigCache();
+        if (signal.aborted) return;
         const sourceId = result.sourceId || entry.sourceId;
         const installedState = await waitForPluginStoreState(
           entry.id,
@@ -672,8 +695,12 @@ export function PluginStorePage() {
           (plugin) =>
             plugin.installed &&
             plugin.configured &&
-            (!version || pluginVersionMatches(plugin.installedVersion, version))
+            (!version || pluginVersionMatches(plugin.installedVersion, version)),
+          undefined,
+          undefined,
+          signal
         );
+        if (installedState.aborted || signal.aborted || !installedState.response) return;
         setData(installedState.response);
         if (
           installedState.timedOut ||
@@ -709,8 +736,12 @@ export function PluginStorePage() {
           const registeredState = await waitForPluginStoreState(
             entry.id,
             sourceId,
-            (plugin) => plugin.registered && plugin.effectiveEnabled
+            (plugin) => plugin.registered && plugin.effectiveEnabled,
+            undefined,
+            undefined,
+            signal
           );
+          if (registeredState.aborted || signal.aborted || !registeredState.response) return;
           setData(registeredState.response);
           if (
             registeredState.timedOut ||
@@ -728,10 +759,13 @@ export function PluginStorePage() {
           'success'
         );
       } catch (err: unknown) {
+        if (signal.aborted) return;
         showNotification(`${t(failedKey)}: ${getErrorMessage(err, t(failedKey))}`, 'error');
         throw err;
       } finally {
-        setInstallingKey('');
+        if (!signal.aborted) {
+          setInstallingKey('');
+        }
       }
     },
     [clearConfigCache, showNotification, t]
@@ -767,6 +801,7 @@ export function PluginStorePage() {
 
     try {
       await runInstall(installOptionsEntry, installOptionsIsUpdate, requestedVersion);
+      if (pollAbortRef.current?.aborted) return;
       setInstallOptionsEntry(null);
       setInstallVersion('');
     } catch {
@@ -777,6 +812,7 @@ export function PluginStorePage() {
   const handleGateConfirm = useCallback(async () => {
     if (!gateEntry) return;
     await runInstall(gateEntry, gateIsUpdate, gateRequestedVersion);
+    if (pollAbortRef.current?.aborted) return;
     setGateOpen(false);
     setGateRequestedVersion('');
   }, [gateEntry, gateIsUpdate, gateRequestedVersion, runInstall]);

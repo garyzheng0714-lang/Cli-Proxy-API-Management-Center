@@ -25,6 +25,7 @@ import {
   IconX,
 } from '@/components/ui/icons';
 import { useHeaderRefresh } from '@/hooks/useHeaderRefresh';
+import { startVisibilityAwareInterval } from '@/hooks/pollingVisibility';
 import { useLocalStorage } from '@/hooks/useLocalStorage';
 import { useAuthStore, useConfigStore, useNotificationStore } from '@/stores';
 import { logsApi, type ErrorLogFile, type LogsQuery } from '@/services/api/logs';
@@ -520,12 +521,18 @@ export function LogsPage() {
     if (!autoRefresh || connectionStatus !== 'connected' || showFileLoggingRequired) {
       return;
     }
-    const id = window.setInterval(() => {
-      loadLogs(true);
-    }, 8000);
-    return () => window.clearInterval(id);
+    return startVisibilityAwareInterval({
+      delayMs: 8000,
+      onTick: () => {
+        loadLogs(true);
+      },
+      onResumeFromHidden: () => {
+        loadLogs(true);
+      },
+      pauseWhenHidden: true,
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [autoRefresh, connectionStatus, showFileLoggingRequired]);
+  }, [autoRefresh, connectionStatus, showFileLoggingRequired, apiBase, managementKey]);
 
   const visibleLines = useMemo(
     () => logState.buffer.slice(logState.visibleFrom),

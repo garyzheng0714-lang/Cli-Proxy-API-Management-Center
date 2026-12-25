@@ -36,10 +36,10 @@ import {
   notifyPluginResourcesChanged,
   resolvePluginAssetURL,
 } from './pluginResources';
-import { waitForPluginState } from './pluginPolling';
+import { createPollingScope, waitForPluginState, type PollingScope } from './pluginPolling';
 import styles from './PluginsPage.module.scss';
 
-type PluginRuntimeWaitStatus = 'ready' | 'globalDisabled' | 'timeout';
+type PluginRuntimeWaitStatus = 'ready' | 'globalDisabled' | 'timeout' | 'aborted';
 
 function PluginCardLogo({ src }: { src: string }) {
   const [failed, setFailed] = useState(false);
@@ -64,6 +64,7 @@ export function PluginsPage() {
   const navigate = useNavigate();
   const connectionStatus = useAuthStore((state) => state.connectionStatus);
   const apiBase = useAuthStore((state) => state.apiBase);
+  const managementKey = useAuthStore((state) => state.managementKey);
   const clearConfigCache = useConfigStore((state) => state.clearCache);
   const showNotification = useNotificationStore((state) => state.showNotification);
   const showConfirmation = useNotificationStore((state) => state.showConfirmation);
@@ -78,6 +79,15 @@ export function PluginsPage() {
   const [deletingID, setDeletingID] = useState('');
   const [openingConfigID, setOpeningConfigID] = useState('');
   const configRequestSeq = useRef(0);
+  const pollAbortRef = useRef<PollingScope | null>(null);
+
+  useEffect(() => {
+    const scope = createPollingScope(`${connectionStatus}\0${apiBase}\0${managementKey}`);
+    pollAbortRef.current = scope;
+    return () => {
+      scope.abort();
+    };
+  }, [connectionStatus, apiBase, managementKey]);
 
   const connected = connectionStatus === 'connected';
 
@@ -88,29 +98,50 @@ export function PluginsPage() {
       return;
     }
 
+    const scope = pollAbortRef.current;
     setLoading(true);
     setError('');
     try {
       const plugins = await pluginsApi.list();
+      if (scope?.aborted) return;
       setData(plugins);
     } catch (err: unknown) {
+      if (scope?.aborted) return;
       setError(
         hasStatus(err, 404)
           ? t('plugin_management.unsupported_backend')
           : getErrorMessage(err, t('plugin_management.load_failed'))
       );
     } finally {
-      setLoading(false);
+      if (!scope?.aborted) {
+        setLoading(false);
+      }
     }
   }, [connected, t]);
 
   const waitForPluginRuntimeState = useCallback(
-    async (id: string, enabled: boolean): Promise<PluginRuntimeWaitStatus> => {
-      const result = await waitForPluginState(id, (item, response) =>
-        enabled
-          ? !response.pluginsEnabled || (item.registered && item.effectiveEnabled)
-          : !item.effectiveEnabled
+    async (
+      id: string,
+      enabled: boolean,
+      operationSignal?: AbortSignal
+    ): Promise<PluginRuntimeWaitStatus> => {
+      const signal = operationSignal ?? pollAbortRef.current?.signal;
+      if (signal?.aborted) {
+        return 'aborted';
+      }
+      const result = await waitForPluginState(
+        id,
+        (item, response) =>
+          enabled
+            ? !response.pluginsEnabled || (item.registered && item.effectiveEnabled)
+            : !item.effectiveEnabled,
+        undefined,
+        undefined,
+        signal
       );
+      if (result.aborted || signal?.aborted || !result.response) {
+        return 'aborted';
+      }
       setData(result.response);
       if (enabled && !result.response.pluginsEnabled) {
         return 'globalDisabled';
@@ -209,12 +240,17 @@ export function PluginsPage() {
   };
 
   const handleTogglePlugin = async (plugin: PluginListEntry, enabled: boolean) => {
-    if (deletingID) return;
+    if (mutatingID || openingConfigID || deletingID) return;
+    const scope = pollAbortRef.current;
+    if (!scope || scope.aborted) return;
+    const signal = scope.startOperation();
     setMutatingID(plugin.id);
     try {
       await pluginsApi.updateEnabled(plugin.id, enabled);
       clearConfigCache();
-      const status = await waitForPluginRuntimeState(plugin.id, enabled);
+      if (signal.aborted) return;
+      const status = await waitForPluginRuntimeState(plugin.id, enabled, signal);
+      if (status === 'aborted' || signal.aborted) return;
       if (status === 'ready') {
         notifyPluginResourcesChanged();
         showNotification(t('plugin_management.toggle_success'), 'success');
@@ -229,6 +265,7 @@ export function PluginsPage() {
         );
       }
     } catch (err: unknown) {
+      if (signal.aborted) return;
       showNotification(
         `${t('plugin_management.toggle_failed')}: ${getErrorMessage(
           err,
@@ -237,7 +274,9 @@ export function PluginsPage() {
         'error'
       );
     } finally {
-      setMutatingID('');
+      if (!signal.aborted) {
+        setMutatingID('');
+      }
     }
   };
 
@@ -300,15 +339,20 @@ export function PluginsPage() {
       return;
     }
 
+    const scope = pollAbortRef.current;
+    if (!scope || scope.aborted) return;
+    const signal = scope.startOperation();
     setMutatingID(editingPlugin.id);
     try {
       await pluginsApi.patchConfig(editingPlugin.id, patch);
       clearConfigCache();
+      if (signal.aborted) return;
       const enabledChanged =
         typeof patch.enabled === 'boolean' && patch.enabled !== editingPlugin.enabled;
       const status = enabledChanged
-        ? await waitForPluginRuntimeState(editingPlugin.id, patch.enabled === true)
+        ? await waitForPluginRuntimeState(editingPlugin.id, patch.enabled === true, signal)
         : await loadPlugins().then((): PluginRuntimeWaitStatus => 'ready');
+      if (status === 'aborted' || signal.aborted) return;
       if (status === 'ready') {
         notifyPluginResourcesChanged();
       }
@@ -327,6 +371,7 @@ export function PluginsPage() {
         );
       }
     } catch (err: unknown) {
+      if (signal.aborted) return;
       showNotification(
         `${t('plugin_management.save_failed')}: ${getErrorMessage(
           err,
@@ -335,7 +380,9 @@ export function PluginsPage() {
         'error'
       );
     } finally {
-      setMutatingID('');
+      if (!signal.aborted) {
+        setMutatingID('');
+      }
     }
   };
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useInterval } from '@/hooks/useInterval';
 import { apiKeyUsageApi } from '@/services/api';
 import { useAuthStore } from '@/stores';
@@ -114,6 +114,16 @@ export function useProviderRecentRequests(options: UseProviderRecentRequestsOpti
     value: cache.cachedUsageByProvider,
   }));
   const [loadingState, setLoadingState] = useState(() => ({ cache, value: false }));
+  const activeRef = useRef(true);
+  const currentScopeRef = useRef({ cache, enabled });
+
+  useEffect(() => {
+    activeRef.current = true;
+    currentScopeRef.current = { cache, enabled };
+    return () => {
+      activeRef.current = false;
+    };
+  }, [cache, enabled]);
 
   const setUsageForCurrentScope = useCallback(
     (value: ProviderRecentRequests) => setUsageState({ cache, value }),
@@ -127,6 +137,11 @@ export function useProviderRecentRequests(options: UseProviderRecentRequestsOpti
 
   const loadRecentRequests = useCallback(
     async (loadOptions: { force?: boolean } = {}) => {
+      const isCurrentScope = () =>
+        activeRef.current &&
+        currentScopeRef.current.cache === cache &&
+        currentScopeRef.current.enabled;
+
       if (!enabled) {
         return EMPTY_USAGE_BY_PROVIDER;
       }
@@ -136,22 +151,30 @@ export function useProviderRecentRequests(options: UseProviderRecentRequestsOpti
         Date.now() - cache.cachedAt < PROVIDER_RECENT_REQUESTS_STALE_TIME_MS;
 
       if (!loadOptions.force && hasFreshCache) {
-        setUsageForCurrentScope(cache.cachedUsageByProvider);
+        if (isCurrentScope()) {
+          setUsageForCurrentScope(cache.cachedUsageByProvider);
+        }
         return cache.cachedUsageByProvider;
       }
 
-      setLoadingForCurrentScope(true);
+      if (isCurrentScope()) {
+        setLoadingForCurrentScope(true);
+      }
       try {
         const nextUsage = await fetchProviderRecentRequests(cache);
-        setUsageForCurrentScope(nextUsage);
+        if (isCurrentScope()) {
+          setUsageForCurrentScope(nextUsage);
+        }
         return nextUsage;
       } catch {
-        if (cache.cachedAt > 0) {
+        if (cache.cachedAt > 0 && isCurrentScope()) {
           setUsageForCurrentScope(cache.cachedUsageByProvider);
         }
         return cache.cachedUsageByProvider;
       } finally {
-        setLoadingForCurrentScope(false);
+        if (isCurrentScope()) {
+          setLoadingForCurrentScope(false);
+        }
       }
     },
     [cache, enabled, setLoadingForCurrentScope, setUsageForCurrentScope]
@@ -174,7 +197,13 @@ export function useProviderRecentRequests(options: UseProviderRecentRequestsOpti
     () => {
       void refreshRecentRequests().catch(() => {});
     },
-    enabled ? PROVIDER_RECENT_REQUESTS_STALE_TIME_MS : null
+    enabled ? PROVIDER_RECENT_REQUESTS_STALE_TIME_MS : null,
+    {
+      pauseWhenHidden: true,
+      onResumeFromHidden: () => {
+        void loadRecentRequests().catch(() => {});
+      },
+    }
   );
 
   const usageByProvider =
