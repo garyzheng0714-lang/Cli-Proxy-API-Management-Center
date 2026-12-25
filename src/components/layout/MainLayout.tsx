@@ -52,6 +52,19 @@ import { LANGUAGE_LABEL_KEYS, LANGUAGE_ORDER } from '@/utils/constants';
 import { isSupportedLanguage } from '@/utils/language';
 import { getSidebarShortcutLabel, isSidebarToggleShortcut } from '@/utils/sidebarShortcut';
 import type { Theme } from '@/types';
+import { useScopedSidebarData, useSidebarServerScopeToken } from './useScopedSidebarData';
+
+const EMPTY_PLUGIN_RESOURCES: PluginResourceEntry[] = [];
+
+const fetchSidebarPluginResources = async (): Promise<PluginResourceEntry[]> => {
+  const plugins = await pluginsApi.list();
+  return collectPluginResourceEntries(Array.isArray(plugins?.plugins) ? plugins.plugins : []);
+};
+
+const fetchSidebarAuthFilesCount = async (): Promise<number | null> => {
+  const response = await authFilesApi.list();
+  return Array.isArray(response?.files) ? response.files.length : null;
+};
 
 const sidebarIcons: Record<string, ReactNode> = {
   dashboard: <IconSidebarDashboard size={18} />,
@@ -314,6 +327,7 @@ export function MainLayout() {
   const logout = useAuthStore((state) => state.logout);
   const connectionStatus = useAuthStore((state) => state.connectionStatus);
   const apiBase = useAuthStore((state) => state.apiBase);
+  const managementKey = useAuthStore((state) => state.managementKey);
   const supportsPlugin = useAuthStore((state) => state.supportsPlugin);
 
   const fetchConfig = useConfigStore((state) => state.fetchConfig);
@@ -327,7 +341,6 @@ export function MainLayout() {
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
-  const [authFilesCount, setAuthFilesCount] = useState<number | null>(null);
   const [railTooltip, setRailTooltip] = useState<{
     targetID: string;
     label: string;
@@ -337,12 +350,10 @@ export function MainLayout() {
   } | null>(null);
   const [languageMenuOpen, setLanguageMenuOpen] = useState(false);
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
-  const [pluginResources, setPluginResources] = useState<PluginResourceEntry[]>([]);
   const [expandedPluginResourceIDs, setExpandedPluginResourceIDs] = useState<Set<string>>(
     () => new Set()
   );
   const contentRef = useRef<HTMLDivElement | null>(null);
-  const authFilesCountRequestRef = useRef(0);
   const railTooltipRef = useRef<HTMLDivElement | null>(null);
   const focusedRailItemRef = useRef<HTMLElement | null>(null);
   const languageMenuRef = useRef<HTMLDivElement | null>(null);
@@ -484,53 +495,22 @@ export function MainLayout() {
     });
   }, [fetchConfig]);
 
-  const loadPluginResources = useCallback(async () => {
-    if (connectionStatus !== 'connected' || !supportsPlugin) {
-      setPluginResources([]);
-      return;
-    }
-
-    try {
-      const plugins = await pluginsApi.list();
-      setPluginResources(collectPluginResourceEntries(plugins.plugins));
-    } catch {
-      setPluginResources([]);
-    }
-  }, [connectionStatus, supportsPlugin]);
-
-  const loadAuthFilesCount = useCallback(async () => {
-    const requestID = ++authFilesCountRequestRef.current;
-    if (connectionStatus !== 'connected') {
-      setAuthFilesCount(null);
-      return;
-    }
-
-    try {
-      const response = await authFilesApi.list();
-      if (requestID !== authFilesCountRequestRef.current) return;
-      setAuthFilesCount(Array.isArray(response?.files) ? response.files.length : null);
-    } catch {
-      if (requestID !== authFilesCountRequestRef.current) return;
-      setAuthFilesCount(null);
-    }
-  }, [connectionStatus]);
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      void loadPluginResources();
-      void loadAuthFilesCount();
-    }, 0);
-
-    window.addEventListener(PLUGIN_RESOURCES_REFRESH_EVENT, loadPluginResources);
-    window.addEventListener(AUTH_FILES_CHANGED_EVENT, loadAuthFilesCount);
-
-    return () => {
-      authFilesCountRequestRef.current += 1;
-      window.clearTimeout(timer);
-      window.removeEventListener(PLUGIN_RESOURCES_REFRESH_EVENT, loadPluginResources);
-      window.removeEventListener(AUTH_FILES_CHANGED_EVENT, loadAuthFilesCount);
-    };
-  }, [apiBase, loadPluginResources, loadAuthFilesCount]);
+  const connected = connectionStatus === 'connected';
+  const serverScopeToken = useSidebarServerScopeToken(apiBase, managementKey);
+  const { data: pluginResources, refresh: refreshPluginResources } = useScopedSidebarData({
+    enabled: connected && supportsPlugin,
+    serverScopeToken,
+    emptyValue: EMPTY_PLUGIN_RESOURCES,
+    refreshEventName: PLUGIN_RESOURCES_REFRESH_EVENT,
+    fetcher: fetchSidebarPluginResources,
+  });
+  const { data: authFilesCount, refresh: refreshAuthFilesCount } = useScopedSidebarData({
+    enabled: connected,
+    serverScopeToken,
+    emptyValue: null,
+    refreshEventName: AUTH_FILES_CHANGED_EVENT,
+    fetcher: fetchSidebarAuthFilesCount,
+  });
 
   const pluginResourceGroups = pluginResources.reduce<
     Array<{ pluginID: string; pluginTitle: string; entries: PluginResourceEntry[] }>
@@ -742,8 +722,8 @@ export function MainLayout() {
     clearCache();
     const results = await Promise.allSettled([
       fetchConfig(true),
-      loadPluginResources(),
-      loadAuthFilesCount(),
+      refreshPluginResources(),
+      refreshAuthFilesCount(),
       triggerHeaderRefresh(),
     ]);
     const rejected = results.find((result) => result.status === 'rejected');

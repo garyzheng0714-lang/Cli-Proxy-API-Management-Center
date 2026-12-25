@@ -116,12 +116,14 @@ export function useProviderRecentRequests(options: UseProviderRecentRequestsOpti
   const [loadingState, setLoadingState] = useState(() => ({ cache, value: false }));
   const activeRef = useRef(true);
   const currentScopeRef = useRef({ cache, enabled });
+  const requestSeqRef = useRef(0);
 
   useEffect(() => {
     activeRef.current = true;
     currentScopeRef.current = { cache, enabled };
     return () => {
       activeRef.current = false;
+      requestSeqRef.current += 1;
     };
   }, [cache, enabled]);
 
@@ -137,22 +139,27 @@ export function useProviderRecentRequests(options: UseProviderRecentRequestsOpti
 
   const loadRecentRequests = useCallback(
     async (loadOptions: { force?: boolean } = {}) => {
-      const isCurrentScope = () =>
-        activeRef.current &&
-        currentScopeRef.current.cache === cache &&
-        currentScopeRef.current.enabled;
-
       if (!enabled) {
         return EMPTY_USAGE_BY_PROVIDER;
       }
+
+      const requestSeq = requestSeqRef.current + 1;
+      requestSeqRef.current = requestSeq;
+
+      const isCurrentScope = () =>
+        activeRef.current &&
+        currentScopeRef.current.cache === cache &&
+        currentScopeRef.current.enabled &&
+        requestSeqRef.current === requestSeq;
 
       const hasFreshCache =
         cache.cachedAt > 0 &&
         Date.now() - cache.cachedAt < PROVIDER_RECENT_REQUESTS_STALE_TIME_MS;
 
-      if (!loadOptions.force && hasFreshCache) {
+      if (!loadOptions.force && hasFreshCache && !cache.inFlightRequest) {
         if (isCurrentScope()) {
           setUsageForCurrentScope(cache.cachedUsageByProvider);
+          setLoadingForCurrentScope(false);
         }
         return cache.cachedUsageByProvider;
       }
@@ -188,10 +195,11 @@ export function useProviderRecentRequests(options: UseProviderRecentRequestsOpti
   useEffect(() => {
     if (!enabled) {
       setUsageForCurrentScope(EMPTY_USAGE_BY_PROVIDER);
+      setLoadingForCurrentScope(false);
       return;
     }
     void loadRecentRequests().catch(() => {});
-  }, [enabled, loadRecentRequests, setUsageForCurrentScope]);
+  }, [enabled, loadRecentRequests, setLoadingForCurrentScope, setUsageForCurrentScope]);
 
   useInterval(
     () => {

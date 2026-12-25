@@ -6,6 +6,7 @@ import {
   type VisibilityPollingTimers,
 } from '@/hooks/pollingVisibility';
 import { createLogRequestQueue } from '@/pages/hooks/logRequests';
+import { runLifecycleScenario } from './helpers/runLifecycleScenario';
 
 interface IntervalEntry {
   id: number;
@@ -469,5 +470,23 @@ describe('visibility polling wiring and caller compatibility', () => {
     // Dashboard and ProvidersWorkbench keep existing useProviderRecentRequests contract.
     expect(dashboardOverviewSource).toContain('useProviderRecentRequests({');
     expect(providersWorkbenchSource).toContain('useProviderRecentRequests({');
+  });
+});
+
+describe('useProviderRecentRequests async lifecycle regression', () => {
+  test('clears isLoading on reconnect when the in-flight request settled while disabled', () => {
+    runLifecycleScenario('recent-reconnect-settled-while-disabled');
+  });
+
+  test('rejoins an in-flight request across disconnect and reconnect for both cold and warm caches', () => {
+    runLifecycleScenario('recent-reconnect-still-inflight');
+  });
+
+  test('recovers cleanly from rejections while disabled or active and isolates out-of-order server switches', () => {
+    runLifecycleScenario('recent-rejection-and-out-of-order-scopes');
+  });
+
+  test('pauses polling while hidden, catches up on stale resume, and cleans up on unmount', () => {
+    runLifecycleScenario('recent-visibility-hidden-and-unmount');
   });
 });

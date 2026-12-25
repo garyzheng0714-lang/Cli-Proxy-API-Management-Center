@@ -492,34 +492,67 @@ export function PluginStorePage() {
   const [installOptionsEntry, setInstallOptionsEntry] = useState<PluginStoreEntry | null>(null);
   const [installOptionsIsUpdate, setInstallOptionsIsUpdate] = useState(false);
   const [installVersion, setInstallVersion] = useState('');
+  const serverScopeKey = `${apiBase}\0${managementKey}`;
+  const scopeKey = `${connectionStatus}\0${serverScopeKey}`;
   const pollAbortRef = useRef<PollingScope | null>(null);
+  const prevServerScopeKeyRef = useRef(serverScopeKey);
+  const listRequestSeqRef = useRef(0);
 
   useEffect(() => {
-    const scope = createPollingScope(`${connectionStatus}\0${apiBase}\0${managementKey}`);
+    const scope = createPollingScope(scopeKey);
+    const hadPreviousScope = pollAbortRef.current !== null;
+    const serverChanged = prevServerScopeKeyRef.current !== serverScopeKey;
     pollAbortRef.current = scope;
+    prevServerScopeKeyRef.current = serverScopeKey;
+
+    if (hadPreviousScope) {
+      setInstallingKey('');
+      setLoading(false);
+      if (serverChanged) {
+        setData(null);
+        setError(null);
+        setRestartRequiredKeys([]);
+        setInstallOptionsEntry(null);
+        setInstallVersion('');
+        setGateOpen(false);
+        setGateEntry(null);
+        setGateRequestedVersion('');
+      }
+    }
+
     return () => {
       scope.abort();
+      listRequestSeqRef.current += 1;
     };
-  }, [connectionStatus, apiBase, managementKey]);
+  }, [scopeKey, serverScopeKey]);
 
   const connected = connectionStatus === 'connected';
 
   const loadStore = useCallback(async () => {
     if (!connected) {
+      listRequestSeqRef.current += 1;
       setLoading(false);
       setError({ kind: 'generic', message: t('notification.connection_required') });
       return;
     }
 
     const scope = pollAbortRef.current;
+    if (!scope || scope.aborted || scope.scopeKey !== scopeKey) {
+      return;
+    }
+
+    const requestSeq = listRequestSeqRef.current + 1;
+    listRequestSeqRef.current = requestSeq;
+    const isCurrentLoad = () => !scope.aborted && listRequestSeqRef.current === requestSeq;
+
     setLoading(true);
     setError(null);
     try {
       const store = await pluginStoreApi.list();
-      if (scope?.aborted) return;
+      if (!isCurrentLoad()) return;
       setData(store);
     } catch (err: unknown) {
-      if (scope?.aborted) return;
+      if (!isCurrentLoad()) return;
       const status = getErrorStatus(err);
       if (status === 404) {
         setError({ kind: 'unsupported', message: t('plugin_store.unsupported_backend') });
@@ -538,11 +571,11 @@ export function PluginStorePage() {
         });
       }
     } finally {
-      if (!scope?.aborted) {
+      if (isCurrentLoad()) {
         setLoading(false);
       }
     }
-  }, [connected, t]);
+  }, [connected, scopeKey, t]);
 
   useHeaderRefresh(loadStore, connected);
 
@@ -656,13 +689,23 @@ export function PluginStorePage() {
   }, [measureDescriptionOverflow, visiblePlugins]);
 
   useEffect(() => {
+    let frame: number | null = null;
     const handleResize = () => {
-      window.requestAnimationFrame(measureDescriptionOverflow);
+      if (frame !== null) {
+        window.cancelAnimationFrame(frame);
+      }
+      frame = window.requestAnimationFrame(() => {
+        frame = null;
+        measureDescriptionOverflow();
+      });
     };
 
     window.addEventListener('resize', handleResize);
     return () => {
       window.removeEventListener('resize', handleResize);
+      if (frame !== null) {
+        window.cancelAnimationFrame(frame);
+      }
     };
   }, [measureDescriptionOverflow]);
 
@@ -673,9 +716,13 @@ export function PluginStorePage() {
   }, []);
 
   const runInstall = useCallback(
-    async (entry: PluginStoreEntry, isUpdate: boolean, requestedVersion = '') => {
+    async (
+      entry: PluginStoreEntry,
+      isUpdate: boolean,
+      requestedVersion = ''
+    ): Promise<boolean> => {
       const scope = pollAbortRef.current;
-      if (!scope || scope.aborted) return;
+      if (!scope || scope.aborted || scope.scopeKey !== scopeKey) return false;
       const signal = scope.startOperation();
       const entryKey = getStoreEntryKey(entry);
       const failedKey = isUpdate ? 'plugin_store.update_failed' : 'plugin_store.install_failed';
@@ -686,8 +733,8 @@ export function PluginStorePage() {
           sourceId: entry.sourceId || undefined,
           version: version || undefined,
         });
+        if (signal.aborted) return false;
         clearConfigCache();
-        if (signal.aborted) return;
         const sourceId = result.sourceId || entry.sourceId;
         const installedState = await waitForPluginStoreState(
           entry.id,
@@ -700,15 +747,18 @@ export function PluginStorePage() {
           undefined,
           signal
         );
-        if (installedState.aborted || signal.aborted || !installedState.response) return;
+        if (installedState.aborted || signal.aborted || !installedState.response) return false;
+        listRequestSeqRef.current += 1;
         setData(installedState.response);
+        setError(null);
+        setLoading(false);
         if (
           installedState.timedOut ||
           !installedState.plugin?.installed ||
           !installedState.plugin.configured
         ) {
           showNotification(t('plugin_store.status_pending'), 'warning');
-          return;
+          return true;
         }
 
         if (result.restartRequired) {
@@ -720,7 +770,7 @@ export function PluginStorePage() {
             'success'
           );
           showNotification(t('plugin_store.restart_required_notice'), 'warning');
-          return;
+          return true;
         }
 
         if (!installedState.response.pluginsEnabled) {
@@ -729,7 +779,7 @@ export function PluginStorePage() {
             'success'
           );
           showNotification(t('plugin_store.global_disabled_hint'), 'warning');
-          return;
+          return true;
         }
 
         if (installedState.plugin.enabled) {
@@ -741,15 +791,18 @@ export function PluginStorePage() {
             undefined,
             signal
           );
-          if (registeredState.aborted || signal.aborted || !registeredState.response) return;
+          if (registeredState.aborted || signal.aborted || !registeredState.response) return false;
+          listRequestSeqRef.current += 1;
           setData(registeredState.response);
+          setError(null);
+          setLoading(false);
           if (
             registeredState.timedOut ||
             !registeredState.plugin?.registered ||
             !registeredState.plugin.effectiveEnabled
           ) {
             showNotification(t('plugin_store.registration_pending'), 'warning');
-            return;
+            return true;
           }
           notifyPluginResourcesChanged();
         }
@@ -758,8 +811,9 @@ export function PluginStorePage() {
           isUpdate ? t('plugin_store.update_success') : t('plugin_store.install_success'),
           'success'
         );
+        return true;
       } catch (err: unknown) {
-        if (signal.aborted) return;
+        if (signal.aborted) return false;
         showNotification(`${t(failedKey)}: ${getErrorMessage(err, t(failedKey))}`, 'error');
         throw err;
       } finally {
@@ -768,10 +822,11 @@ export function PluginStorePage() {
         }
       }
     },
-    [clearConfigCache, showNotification, t]
+    [clearConfigCache, scopeKey, showNotification, t]
   );
 
   const handleInstall = (entry: PluginStoreEntry) => {
+    if (!connected || installingKey) return;
     const isUpdate = entry.installed && entry.updateAvailable;
     setInstallOptionsEntry(entry);
     setInstallOptionsIsUpdate(isUpdate);
@@ -785,7 +840,7 @@ export function PluginStorePage() {
   }, [installingKey]);
 
   const handleInstallOptionsConfirm = useCallback(async () => {
-    if (!installOptionsEntry) return;
+    if (!installOptionsEntry || installingKey) return;
     const requestedVersion = installVersion.trim();
 
     // Third-party plugins must clear the multi-step confirmation gauntlet first.
@@ -800,22 +855,26 @@ export function PluginStorePage() {
     }
 
     try {
-      await runInstall(installOptionsEntry, installOptionsIsUpdate, requestedVersion);
-      if (pollAbortRef.current?.aborted) return;
+      const completed = await runInstall(
+        installOptionsEntry,
+        installOptionsIsUpdate,
+        requestedVersion
+      );
+      if (!completed) return;
       setInstallOptionsEntry(null);
       setInstallVersion('');
     } catch {
       // runInstall already surfaced a notification; keep the modal available for correction.
     }
-  }, [installOptionsEntry, installOptionsIsUpdate, installVersion, runInstall]);
+  }, [installOptionsEntry, installOptionsIsUpdate, installVersion, installingKey, runInstall]);
 
   const handleGateConfirm = useCallback(async () => {
-    if (!gateEntry) return;
-    await runInstall(gateEntry, gateIsUpdate, gateRequestedVersion);
-    if (pollAbortRef.current?.aborted) return;
+    if (!gateEntry || installingKey) return;
+    const completed = await runInstall(gateEntry, gateIsUpdate, gateRequestedVersion);
+    if (!completed) return;
     setGateOpen(false);
     setGateRequestedVersion('');
-  }, [gateEntry, gateIsUpdate, gateRequestedVersion, runInstall]);
+  }, [gateEntry, gateIsUpdate, gateRequestedVersion, installingKey, runInstall]);
 
   const handleGateClose = useCallback(() => {
     setGateOpen(false);

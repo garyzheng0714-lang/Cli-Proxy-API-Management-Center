@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import * as pluginPollingCore from '@/features/plugins/pluginPollingCore';
 import type { PollingClock } from '@/features/plugins/pluginPollingCore';
+import { runLifecycleScenario } from './helpers/runLifecycleScenario';
 
 const { pollUntilState } = pluginPollingCore;
 
@@ -372,8 +373,6 @@ describe('plugin polling wiring and compatibility', () => {
   test('PluginsPage keeps aborted scope across unmount and captures operation signal before mutations', () => {
     expect(pluginsPageSource).toContain('createPollingScope');
     expect(pluginsPageSource).toContain('pollAbortRef');
-    expect(pluginsPageSource).toContain('[connectionStatus, apiBase, managementKey]');
-    // Cleanup must not null pollAbortRef.current, which previously masked signal.aborted.
     expect(pluginsPageSource).not.toContain('pollAbortRef.current = null');
     expect(pluginsPageSource).toContain('const signal = scope.startOperation();');
     expect(pluginsPageSource).toContain('if (signal.aborted) return;');
@@ -384,11 +383,45 @@ describe('plugin polling wiring and compatibility', () => {
   test('PluginStorePage keeps aborted scope across unmount and guards install modal state updates', () => {
     expect(storePageSource).toContain('createPollingScope');
     expect(storePageSource).toContain('pollAbortRef');
-    expect(storePageSource).toContain('[connectionStatus, apiBase, managementKey]');
     expect(storePageSource).not.toContain('pollAbortRef.current = null');
     expect(storePageSource).toContain('const signal = scope.startOperation();');
     expect(storePageSource).toContain('installedState.aborted');
     expect(storePageSource).toContain('registeredState.aborted');
-    expect(storePageSource).toContain('if (pollAbortRef.current?.aborted) return;');
+    expect(storePageSource).not.toContain('if (pollAbortRef.current?.aborted) return;');
+    expect(storePageSource).toContain('if (!completed) return;');
+  });
+});
+
+describe('plugin pages async lifecycle regression', () => {
+  test('PluginsPage unlocks mutatingID after reconnect and isolates stale toggle rejections', () => {
+    runLifecycleScenario('plugins-reconnect-toggle');
+  });
+
+  test('PluginsPage cleans up config loading, config saving, and stale delete confirmations across reconnect and server switch', () => {
+    runLifecycleScenario('plugins-reconnect-config-and-delete');
+  });
+
+  test('PluginsPage reloads and clears loading when apiBase or managementKey changes while connected', () => {
+    runLifecycleScenario('plugins-server-switch-loading');
+  });
+
+  test('PluginsPage ignores out-of-order list responses, stale rejections, and slow refreshes superseded by toggle polling', () => {
+    runLifecycleScenario('plugins-out-of-order-and-rejection');
+  });
+
+  test('PluginsPage performs zero post-unmount state writes, cache clears, or notifications', () => {
+    runLifecycleScenario('plugins-unmount-cleanup');
+  });
+
+  test('PluginStorePage unlocks installingKey after reconnect and keeps aborted install modals open for retry or close', () => {
+    runLifecycleScenario('store-reconnect-install');
+  });
+
+  test('PluginStorePage reloads on server switch and prevents stale list loads from overwriting newer or post-install state', () => {
+    runLifecycleScenario('store-server-switch-and-out-of-order');
+  });
+
+  test('PluginStorePage cancels resize animation frames and suppresses all post-unmount writes and notifications', () => {
+    runLifecycleScenario('store-unmount-cleanup');
   });
 });

@@ -78,46 +78,84 @@ export function PluginsPage() {
   const [mutatingID, setMutatingID] = useState('');
   const [deletingID, setDeletingID] = useState('');
   const [openingConfigID, setOpeningConfigID] = useState('');
+  const serverScopeKey = `${apiBase}\0${managementKey}`;
+  const scopeKey = `${connectionStatus}\0${serverScopeKey}`;
   const configRequestSeq = useRef(0);
+  const listRequestSeqRef = useRef(0);
+  const openingConfigRef = useRef(false);
   const pollAbortRef = useRef<PollingScope | null>(null);
+  const prevServerScopeKeyRef = useRef(serverScopeKey);
 
   useEffect(() => {
-    const scope = createPollingScope(`${connectionStatus}\0${apiBase}\0${managementKey}`);
+    const scope = createPollingScope(scopeKey);
+    const hadPreviousScope = pollAbortRef.current !== null;
+    const serverChanged = prevServerScopeKeyRef.current !== serverScopeKey;
     pollAbortRef.current = scope;
+    prevServerScopeKeyRef.current = serverScopeKey;
+
+    if (hadPreviousScope) {
+      setMutatingID('');
+      setDeletingID('');
+      setOpeningConfigID('');
+      setLoading(false);
+      if (serverChanged) {
+        setData(null);
+        setError('');
+        setEditingPlugin(null);
+        setDraft(null);
+        openingConfigRef.current = false;
+      } else if (openingConfigRef.current) {
+        setEditingPlugin(null);
+        setDraft(null);
+        openingConfigRef.current = false;
+      }
+    }
+
     return () => {
       scope.abort();
+      listRequestSeqRef.current += 1;
+      configRequestSeq.current += 1;
     };
-  }, [connectionStatus, apiBase, managementKey]);
+  }, [scopeKey, serverScopeKey]);
 
   const connected = connectionStatus === 'connected';
 
   const loadPlugins = useCallback(async () => {
     if (!connected) {
+      listRequestSeqRef.current += 1;
       setLoading(false);
       setError(t('notification.connection_required'));
       return;
     }
 
     const scope = pollAbortRef.current;
+    if (!scope || scope.aborted || scope.scopeKey !== scopeKey) {
+      return;
+    }
+
+    const requestSeq = listRequestSeqRef.current + 1;
+    listRequestSeqRef.current = requestSeq;
+    const isCurrentLoad = () => !scope.aborted && listRequestSeqRef.current === requestSeq;
+
     setLoading(true);
     setError('');
     try {
       const plugins = await pluginsApi.list();
-      if (scope?.aborted) return;
+      if (!isCurrentLoad()) return;
       setData(plugins);
     } catch (err: unknown) {
-      if (scope?.aborted) return;
+      if (!isCurrentLoad()) return;
       setError(
         hasStatus(err, 404)
           ? t('plugin_management.unsupported_backend')
           : getErrorMessage(err, t('plugin_management.load_failed'))
       );
     } finally {
-      if (!scope?.aborted) {
+      if (isCurrentLoad()) {
         setLoading(false);
       }
     }
-  }, [connected, t]);
+  }, [connected, scopeKey, t]);
 
   const waitForPluginRuntimeState = useCallback(
     async (
@@ -142,7 +180,10 @@ export function PluginsPage() {
       if (result.aborted || signal?.aborted || !result.response) {
         return 'aborted';
       }
+      listRequestSeqRef.current += 1;
       setData(result.response);
+      setError('');
+      setLoading(false);
       if (enabled && !result.response.pluginsEnabled) {
         return 'globalDisabled';
       }
@@ -196,20 +237,23 @@ export function PluginsPage() {
 
   const openConfigSheet = async (plugin: PluginListEntry) => {
     if (openingConfigID || mutatingID || deletingID) return;
+    const scope = pollAbortRef.current;
+    if (!scope || scope.aborted || scope.scopeKey !== scopeKey) return;
 
     const requestSeq = configRequestSeq.current + 1;
     configRequestSeq.current = requestSeq;
+    openingConfigRef.current = true;
     setOpeningConfigID(plugin.id);
     setEditingPlugin(plugin);
     setDraft(null);
 
     try {
       const currentConfig = await pluginsApi.getConfig(plugin.id);
-      if (configRequestSeq.current !== requestSeq) return;
+      if (scope.aborted || configRequestSeq.current !== requestSeq) return;
 
       setDraft(buildPluginConfigDraft(plugin, currentConfig));
     } catch (err: unknown) {
-      if (configRequestSeq.current !== requestSeq) return;
+      if (scope.aborted || configRequestSeq.current !== requestSeq) return;
 
       setEditingPlugin(null);
       setDraft(null);
@@ -223,7 +267,8 @@ export function PluginsPage() {
         'error'
       );
     } finally {
-      if (configRequestSeq.current === requestSeq) {
+      if (!scope.aborted && configRequestSeq.current === requestSeq) {
+        openingConfigRef.current = false;
         setOpeningConfigID('');
       }
     }
@@ -242,13 +287,13 @@ export function PluginsPage() {
   const handleTogglePlugin = async (plugin: PluginListEntry, enabled: boolean) => {
     if (mutatingID || openingConfigID || deletingID) return;
     const scope = pollAbortRef.current;
-    if (!scope || scope.aborted) return;
+    if (!scope || scope.aborted || scope.scopeKey !== scopeKey) return;
     const signal = scope.startOperation();
     setMutatingID(plugin.id);
     try {
       await pluginsApi.updateEnabled(plugin.id, enabled);
-      clearConfigCache();
       if (signal.aborted) return;
+      clearConfigCache();
       const status = await waitForPluginRuntimeState(plugin.id, enabled, signal);
       if (status === 'aborted' || signal.aborted) return;
       if (status === 'ready') {
@@ -282,6 +327,8 @@ export function PluginsPage() {
 
   const handleDeletePlugin = (plugin: PluginListEntry) => {
     if (!connected || mutatingID || openingConfigID || deletingID) return;
+    const scope = pollAbortRef.current;
+    if (!scope || scope.aborted || scope.scopeKey !== scopeKey) return;
 
     const name = getPluginTitle(plugin);
     showConfirmation({
@@ -290,22 +337,27 @@ export function PluginsPage() {
       variant: 'danger',
       confirmText: t('plugin_management.delete_plugin'),
       onConfirm: async () => {
+        if (scope.aborted || pollAbortRef.current !== scope) return;
+        const signal = scope.startOperation();
         setDeletingID(plugin.id);
         setMutatingID(plugin.id);
         try {
           const result = await pluginsApi.deletePlugin(plugin.id);
+          if (signal.aborted) return;
           clearConfigCache();
           if (editingPlugin?.id === plugin.id) {
             setEditingPlugin(null);
             setDraft(null);
           }
           await loadPlugins();
+          if (signal.aborted) return;
           notifyPluginResourcesChanged();
           showNotification(t('plugin_management.delete_success'), 'success');
           if (result.restartRequired) {
             showNotification(t('plugin_management.delete_restart_required'), 'warning');
           }
         } catch (err: unknown) {
+          if (signal.aborted) return;
           const restartRequired = hasRestartRequiredError(err);
           const fallback = restartRequired
             ? t('plugin_management.delete_restart_required')
@@ -315,8 +367,10 @@ export function PluginsPage() {
             restartRequired ? 'warning' : 'error'
           );
         } finally {
-          setDeletingID('');
-          setMutatingID('');
+          if (!signal.aborted) {
+            setDeletingID('');
+            setMutatingID('');
+          }
         }
       },
     });
@@ -340,13 +394,13 @@ export function PluginsPage() {
     }
 
     const scope = pollAbortRef.current;
-    if (!scope || scope.aborted) return;
+    if (!scope || scope.aborted || scope.scopeKey !== scopeKey) return;
     const signal = scope.startOperation();
     setMutatingID(editingPlugin.id);
     try {
       await pluginsApi.patchConfig(editingPlugin.id, patch);
-      clearConfigCache();
       if (signal.aborted) return;
+      clearConfigCache();
       const enabledChanged =
         typeof patch.enabled === 'boolean' && patch.enabled !== editingPlugin.enabled;
       const status = enabledChanged
