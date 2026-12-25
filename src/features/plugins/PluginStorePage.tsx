@@ -42,6 +42,7 @@ import {
   waitForPluginStoreState,
   type PollingScope,
 } from './pluginPolling';
+import { usePluginPageScopeTokens, useScopedState } from './pluginPageScope';
 import styles from './PluginStorePage.module.scss';
 
 type StoreStatusFilter = 'all' | 'installed' | 'notInstalled' | 'updates';
@@ -82,6 +83,7 @@ const formatInstallType = (installType: string) =>
     .map((part) => (part ? `${part[0].toUpperCase()}${part.slice(1)}` : part))
     .join(' ');
 const releaseVersionsCache = new Map<string, PluginReleaseVersion[]>();
+const EMPTY_STRING_LIST: string[] = [];
 
 const formatReleaseDate = (value: string, locale: string) => {
   if (!value) return '';
@@ -472,50 +474,84 @@ export function PluginStorePage() {
   const clearConfigCache = useConfigStore((state) => state.clearCache);
   const showNotification = useNotificationStore((state) => state.showNotification);
 
-  const [data, setData] = useState<PluginStoreResponse | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<StoreLoadError | null>(null);
+  const { serverScopeToken, sessionScopeToken } = usePluginPageScopeTokens(
+    connectionStatus,
+    apiBase,
+    managementKey
+  );
+  const connected = connectionStatus === 'connected';
+
+  const [data, setData] = useScopedState<PluginStoreResponse | null>(serverScopeToken, null);
+  const [scopedLoading, setLoading] = useScopedState<boolean>(sessionScopeToken, connected);
+  const [scopedError, setError] = useScopedState<StoreLoadError | null>(sessionScopeToken, null);
   const [filter, setFilter] = useState('');
   const [statusFilter, setStatusFilter] = useState<StoreStatusFilter>('all');
-  const [installingKey, setInstallingKey] = useState('');
-  const [restartRequiredKeys, setRestartRequiredKeys] = useState<string[]>([]);
-  const [expandedDescriptionKeys, setExpandedDescriptionKeys] = useState<string[]>([]);
-  const [overflowingDescriptionKeys, setOverflowingDescriptionKeys] = useState<string[]>([]);
+  const [installingKey, setInstallingKey] = useScopedState<string>(sessionScopeToken, '');
+  const [restartRequiredKeys, setRestartRequiredKeys] = useScopedState<string[]>(
+    serverScopeToken,
+    EMPTY_STRING_LIST
+  );
+  const [expandedDescriptionKeys, setExpandedDescriptionKeys] = useScopedState<string[]>(
+    serverScopeToken,
+    EMPTY_STRING_LIST
+  );
+  const [overflowingDescriptionKeys, setOverflowingDescriptionKeys] = useScopedState<string[]>(
+    serverScopeToken,
+    EMPTY_STRING_LIST
+  );
   const descriptionRefs = useRef<Record<string, HTMLParagraphElement | null>>({});
 
   // Multi-step install gauntlet, shown only for non-official (third-party) plugins.
-  const [gateOpen, setGateOpen] = useState(false);
-  const [gateEntry, setGateEntry] = useState<PluginStoreEntry | null>(null);
-  const [gateIsUpdate, setGateIsUpdate] = useState(false);
-  const [gateRequestedVersion, setGateRequestedVersion] = useState('');
+  const [gateOpen, setGateOpen] = useScopedState<boolean>(serverScopeToken, false);
+  const [gateEntry, setGateEntry] = useScopedState<PluginStoreEntry | null>(serverScopeToken, null);
+  const [gateIsUpdate, setGateIsUpdate] = useScopedState<boolean>(serverScopeToken, false);
+  const [gateRequestedVersion, setGateRequestedVersion] = useScopedState<string>(
+    serverScopeToken,
+    ''
+  );
 
-  const [installOptionsEntry, setInstallOptionsEntry] = useState<PluginStoreEntry | null>(null);
-  const [installOptionsIsUpdate, setInstallOptionsIsUpdate] = useState(false);
-  const [installVersion, setInstallVersion] = useState('');
-  const serverScopeKey = `${apiBase}\0${managementKey}`;
-  const scopeKey = `${connectionStatus}\0${serverScopeKey}`;
+  const [installOptionsEntry, setInstallOptionsEntry] = useScopedState<PluginStoreEntry | null>(
+    serverScopeToken,
+    null
+  );
+  const [installOptionsIsUpdate, setInstallOptionsIsUpdate] = useScopedState<boolean>(
+    serverScopeToken,
+    false
+  );
+  const [installVersion, setInstallVersion] = useScopedState<string>(serverScopeToken, '');
+
+  const loading = connected ? scopedLoading : false;
+  const error: StoreLoadError | null = connected
+    ? scopedError
+    : { kind: 'generic', message: t('notification.connection_required') };
+
   const pollAbortRef = useRef<PollingScope | null>(null);
-  const prevServerScopeKeyRef = useRef(serverScopeKey);
+  const scopeSessionTokenRef = useRef<symbol | null>(null);
+  const prevServerScopeTokenRef = useRef(serverScopeToken);
   const listRequestSeqRef = useRef(0);
 
   useEffect(() => {
-    const scope = createPollingScope(scopeKey);
+    const scope = createPollingScope();
     const hadPreviousScope = pollAbortRef.current !== null;
-    const serverChanged = prevServerScopeKeyRef.current !== serverScopeKey;
+    const serverChanged = prevServerScopeTokenRef.current !== serverScopeToken;
     pollAbortRef.current = scope;
-    prevServerScopeKeyRef.current = serverScopeKey;
+    scopeSessionTokenRef.current = sessionScopeToken;
+    prevServerScopeTokenRef.current = serverScopeToken;
 
     if (hadPreviousScope) {
       setInstallingKey('');
-      setLoading(false);
       if (serverChanged) {
         setData(null);
         setError(null);
-        setRestartRequiredKeys([]);
+        setRestartRequiredKeys(EMPTY_STRING_LIST);
+        setExpandedDescriptionKeys(EMPTY_STRING_LIST);
+        setOverflowingDescriptionKeys(EMPTY_STRING_LIST);
         setInstallOptionsEntry(null);
+        setInstallOptionsIsUpdate(false);
         setInstallVersion('');
         setGateOpen(false);
         setGateEntry(null);
+        setGateIsUpdate(false);
         setGateRequestedVersion('');
       }
     }
@@ -524,20 +560,34 @@ export function PluginStorePage() {
       scope.abort();
       listRequestSeqRef.current += 1;
     };
-  }, [scopeKey, serverScopeKey]);
-
-  const connected = connectionStatus === 'connected';
+  }, [
+    serverScopeToken,
+    sessionScopeToken,
+    setData,
+    setError,
+    setExpandedDescriptionKeys,
+    setGateEntry,
+    setGateIsUpdate,
+    setGateOpen,
+    setGateRequestedVersion,
+    setInstallOptionsEntry,
+    setInstallOptionsIsUpdate,
+    setInstallVersion,
+    setInstallingKey,
+    setOverflowingDescriptionKeys,
+    setRestartRequiredKeys,
+  ]);
 
   const loadStore = useCallback(async () => {
     if (!connected) {
       listRequestSeqRef.current += 1;
       setLoading(false);
-      setError({ kind: 'generic', message: t('notification.connection_required') });
+      setError(null);
       return;
     }
 
     const scope = pollAbortRef.current;
-    if (!scope || scope.aborted || scope.scopeKey !== scopeKey) {
+    if (!scope || scope.aborted || scopeSessionTokenRef.current !== sessionScopeToken) {
       return;
     }
 
@@ -575,7 +625,7 @@ export function PluginStorePage() {
         setLoading(false);
       }
     }
-  }, [connected, scopeKey, t]);
+  }, [connected, sessionScopeToken, setData, setError, setLoading, t]);
 
   useHeaderRefresh(loadStore, connected);
 
@@ -679,7 +729,7 @@ export function PluginStorePage() {
       }
       return nextIDs;
     });
-  }, []);
+  }, [setOverflowingDescriptionKeys]);
 
   useEffect(() => {
     const frame = window.requestAnimationFrame(measureDescriptionOverflow);
@@ -709,11 +759,14 @@ export function PluginStorePage() {
     };
   }, [measureDescriptionOverflow]);
 
-  const toggleDescription = useCallback((id: string) => {
-    setExpandedDescriptionKeys((current) =>
-      current.includes(id) ? current.filter((currentID) => currentID !== id) : [...current, id]
-    );
-  }, []);
+  const toggleDescription = useCallback(
+    (id: string) => {
+      setExpandedDescriptionKeys((current) =>
+        current.includes(id) ? current.filter((currentID) => currentID !== id) : [...current, id]
+      );
+    },
+    [setExpandedDescriptionKeys]
+  );
 
   const runInstall = useCallback(
     async (
@@ -722,7 +775,9 @@ export function PluginStorePage() {
       requestedVersion = ''
     ): Promise<boolean> => {
       const scope = pollAbortRef.current;
-      if (!scope || scope.aborted || scope.scopeKey !== scopeKey) return false;
+      if (!scope || scope.aborted || scopeSessionTokenRef.current !== sessionScopeToken) {
+        return false;
+      }
       const signal = scope.startOperation();
       const entryKey = getStoreEntryKey(entry);
       const failedKey = isUpdate ? 'plugin_store.update_failed' : 'plugin_store.install_failed';
@@ -822,7 +877,17 @@ export function PluginStorePage() {
         }
       }
     },
-    [clearConfigCache, scopeKey, showNotification, t]
+    [
+      clearConfigCache,
+      sessionScopeToken,
+      setData,
+      setError,
+      setInstallingKey,
+      setLoading,
+      setRestartRequiredKeys,
+      showNotification,
+      t,
+    ]
   );
 
   const handleInstall = (entry: PluginStoreEntry) => {
@@ -837,7 +902,7 @@ export function PluginStorePage() {
     if (installingKey) return;
     setInstallOptionsEntry(null);
     setInstallVersion('');
-  }, [installingKey]);
+  }, [installingKey, setInstallOptionsEntry, setInstallVersion]);
 
   const handleInstallOptionsConfirm = useCallback(async () => {
     if (!installOptionsEntry || installingKey) return;
@@ -866,7 +931,19 @@ export function PluginStorePage() {
     } catch {
       // runInstall already surfaced a notification; keep the modal available for correction.
     }
-  }, [installOptionsEntry, installOptionsIsUpdate, installVersion, installingKey, runInstall]);
+  }, [
+    installOptionsEntry,
+    installOptionsIsUpdate,
+    installVersion,
+    installingKey,
+    runInstall,
+    setGateEntry,
+    setGateIsUpdate,
+    setGateOpen,
+    setGateRequestedVersion,
+    setInstallOptionsEntry,
+    setInstallVersion,
+  ]);
 
   const handleGateConfirm = useCallback(async () => {
     if (!gateEntry || installingKey) return;
@@ -874,12 +951,20 @@ export function PluginStorePage() {
     if (!completed) return;
     setGateOpen(false);
     setGateRequestedVersion('');
-  }, [gateEntry, gateIsUpdate, gateRequestedVersion, installingKey, runInstall]);
+  }, [
+    gateEntry,
+    gateIsUpdate,
+    gateRequestedVersion,
+    installingKey,
+    runInstall,
+    setGateOpen,
+    setGateRequestedVersion,
+  ]);
 
   const handleGateClose = useCallback(() => {
     setGateOpen(false);
     setGateRequestedVersion('');
-  }, []);
+  }, [setGateOpen, setGateRequestedVersion]);
 
   const renderCard = (entry: PluginStoreEntry) => {
     const entryKey = getStoreEntryKey(entry);

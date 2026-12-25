@@ -37,6 +37,7 @@ import {
   resolvePluginAssetURL,
 } from './pluginResources';
 import { createPollingScope, waitForPluginState, type PollingScope } from './pluginPolling';
+import { usePluginPageScopeTokens, useScopedState } from './pluginPageScope';
 import styles from './PluginsPage.module.scss';
 
 type PluginRuntimeWaitStatus = 'ready' | 'globalDisabled' | 'timeout' | 'aborted';
@@ -69,35 +70,48 @@ export function PluginsPage() {
   const showNotification = useNotificationStore((state) => state.showNotification);
   const showConfirmation = useNotificationStore((state) => state.showConfirmation);
 
-  const [data, setData] = useState<PluginListResponse | null>(null);
+  const { serverScopeToken, sessionScopeToken } = usePluginPageScopeTokens(
+    connectionStatus,
+    apiBase,
+    managementKey
+  );
+  const connected = connectionStatus === 'connected';
+
+  const [data, setData] = useScopedState<PluginListResponse | null>(serverScopeToken, null);
   const [filter, setFilter] = useState('');
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
-  const [editingPlugin, setEditingPlugin] = useState<PluginListEntry | null>(null);
-  const [draft, setDraft] = useState<PluginConfigDraft | null>(null);
-  const [mutatingID, setMutatingID] = useState('');
-  const [deletingID, setDeletingID] = useState('');
-  const [openingConfigID, setOpeningConfigID] = useState('');
-  const serverScopeKey = `${apiBase}\0${managementKey}`;
-  const scopeKey = `${connectionStatus}\0${serverScopeKey}`;
+  const [scopedLoading, setLoading] = useScopedState<boolean>(sessionScopeToken, connected);
+  const [scopedError, setError] = useScopedState<string>(sessionScopeToken, '');
+  const [editingPlugin, setEditingPlugin] = useScopedState<PluginListEntry | null>(
+    serverScopeToken,
+    null
+  );
+  const [draft, setDraft] = useScopedState<PluginConfigDraft | null>(serverScopeToken, null);
+  const [mutatingID, setMutatingID] = useScopedState<string>(sessionScopeToken, '');
+  const [deletingID, setDeletingID] = useScopedState<string>(sessionScopeToken, '');
+  const [openingConfigID, setOpeningConfigID] = useScopedState<string>(sessionScopeToken, '');
+
+  const loading = connected ? scopedLoading : false;
+  const error = connected ? scopedError : t('notification.connection_required');
+
   const configRequestSeq = useRef(0);
   const listRequestSeqRef = useRef(0);
   const openingConfigRef = useRef(false);
   const pollAbortRef = useRef<PollingScope | null>(null);
-  const prevServerScopeKeyRef = useRef(serverScopeKey);
+  const scopeSessionTokenRef = useRef<symbol | null>(null);
+  const prevServerScopeTokenRef = useRef(serverScopeToken);
 
   useEffect(() => {
-    const scope = createPollingScope(scopeKey);
+    const scope = createPollingScope();
     const hadPreviousScope = pollAbortRef.current !== null;
-    const serverChanged = prevServerScopeKeyRef.current !== serverScopeKey;
+    const serverChanged = prevServerScopeTokenRef.current !== serverScopeToken;
     pollAbortRef.current = scope;
-    prevServerScopeKeyRef.current = serverScopeKey;
+    scopeSessionTokenRef.current = sessionScopeToken;
+    prevServerScopeTokenRef.current = serverScopeToken;
 
     if (hadPreviousScope) {
       setMutatingID('');
       setDeletingID('');
       setOpeningConfigID('');
-      setLoading(false);
       if (serverChanged) {
         setData(null);
         setError('');
@@ -116,20 +130,28 @@ export function PluginsPage() {
       listRequestSeqRef.current += 1;
       configRequestSeq.current += 1;
     };
-  }, [scopeKey, serverScopeKey]);
-
-  const connected = connectionStatus === 'connected';
+  }, [
+    serverScopeToken,
+    sessionScopeToken,
+    setData,
+    setDeletingID,
+    setDraft,
+    setEditingPlugin,
+    setError,
+    setMutatingID,
+    setOpeningConfigID,
+  ]);
 
   const loadPlugins = useCallback(async () => {
     if (!connected) {
       listRequestSeqRef.current += 1;
       setLoading(false);
-      setError(t('notification.connection_required'));
+      setError('');
       return;
     }
 
     const scope = pollAbortRef.current;
-    if (!scope || scope.aborted || scope.scopeKey !== scopeKey) {
+    if (!scope || scope.aborted || scopeSessionTokenRef.current !== sessionScopeToken) {
       return;
     }
 
@@ -155,7 +177,7 @@ export function PluginsPage() {
         setLoading(false);
       }
     }
-  }, [connected, scopeKey, t]);
+  }, [connected, sessionScopeToken, setData, setError, setLoading, t]);
 
   const waitForPluginRuntimeState = useCallback(
     async (
@@ -189,7 +211,7 @@ export function PluginsPage() {
       }
       return result.timedOut ? 'timeout' : 'ready';
     },
-    []
+    [setData, setError, setLoading]
   );
 
   useHeaderRefresh(loadPlugins, connected);
@@ -238,7 +260,7 @@ export function PluginsPage() {
   const openConfigSheet = async (plugin: PluginListEntry) => {
     if (openingConfigID || mutatingID || deletingID) return;
     const scope = pollAbortRef.current;
-    if (!scope || scope.aborted || scope.scopeKey !== scopeKey) return;
+    if (!scope || scope.aborted || scopeSessionTokenRef.current !== sessionScopeToken) return;
 
     const requestSeq = configRequestSeq.current + 1;
     configRequestSeq.current = requestSeq;
@@ -287,7 +309,7 @@ export function PluginsPage() {
   const handleTogglePlugin = async (plugin: PluginListEntry, enabled: boolean) => {
     if (mutatingID || openingConfigID || deletingID) return;
     const scope = pollAbortRef.current;
-    if (!scope || scope.aborted || scope.scopeKey !== scopeKey) return;
+    if (!scope || scope.aborted || scopeSessionTokenRef.current !== sessionScopeToken) return;
     const signal = scope.startOperation();
     setMutatingID(plugin.id);
     try {
@@ -328,7 +350,7 @@ export function PluginsPage() {
   const handleDeletePlugin = (plugin: PluginListEntry) => {
     if (!connected || mutatingID || openingConfigID || deletingID) return;
     const scope = pollAbortRef.current;
-    if (!scope || scope.aborted || scope.scopeKey !== scopeKey) return;
+    if (!scope || scope.aborted || scopeSessionTokenRef.current !== sessionScopeToken) return;
 
     const name = getPluginTitle(plugin);
     showConfirmation({
@@ -394,7 +416,7 @@ export function PluginsPage() {
     }
 
     const scope = pollAbortRef.current;
-    if (!scope || scope.aborted || scope.scopeKey !== scopeKey) return;
+    if (!scope || scope.aborted || scopeSessionTokenRef.current !== sessionScopeToken) return;
     const signal = scope.startOperation();
     setMutatingID(editingPlugin.id);
     try {

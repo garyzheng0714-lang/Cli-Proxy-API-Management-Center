@@ -378,6 +378,9 @@ describe('plugin polling wiring and compatibility', () => {
     expect(pluginsPageSource).toContain('if (signal.aborted) return;');
     expect(pluginsPageSource).toContain('if (!signal.aborted)');
     expect(pluginsPageSource).toContain("status === 'aborted'");
+    expect(pluginsPageSource).toContain('usePluginPageScopeTokens');
+    expect(pluginsPageSource).toContain('useScopedState');
+    expect(pluginsPageSource).not.toContain('${apiBase}\\0${managementKey}');
   });
 
   test('PluginStorePage keeps aborted scope across unmount and guards install modal state updates', () => {
@@ -389,6 +392,9 @@ describe('plugin polling wiring and compatibility', () => {
     expect(storePageSource).toContain('registeredState.aborted');
     expect(storePageSource).not.toContain('if (pollAbortRef.current?.aborted) return;');
     expect(storePageSource).toContain('if (!completed) return;');
+    expect(storePageSource).toContain('usePluginPageScopeTokens');
+    expect(storePageSource).toContain('useScopedState');
+    expect(storePageSource).not.toContain('${apiBase}\\0${managementKey}');
   });
 });
 
@@ -423,5 +429,13 @@ describe('plugin pages async lifecycle regression', () => {
 
   test('PluginStorePage cancels resize animation frames and suppresses all post-unmount writes and notifications', () => {
     runLifecycleScenario('store-unmount-cleanup');
+  });
+
+  test('PluginsPage clears stale list, logos, errors, and config sheet on first render after server or key switch while preserving same-server reconnect draft', () => {
+    runLifecycleScenario('plugins-first-paint-server-and-key-switch');
+  });
+
+  test('PluginStorePage clears stale cards, logos, banners, and install modals on first render after server or key switch while preserving same-server reconnect modal', () => {
+    runLifecycleScenario('store-first-paint-server-and-key-switch');
   });
 });
